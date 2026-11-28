@@ -360,22 +360,29 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
     return forceFreshSocket ? getFreshRetryDispatcher(insecure) : getDirectDispatcher(insecure);
   }
 
+  if (forceFreshSocket) return buildProxyDispatcher(normalized, insecure);
+
   const key = `${normalized}::${insecure ? "insecure" : "secure"}`;
   if (!proxyDispatchers.has(key)) {
     // Evict oldest entry if max size reached
     if (proxyDispatchers.size >= MEMORY_CONFIG.proxyDispatchersMaxSize) {
       proxyDispatchers.delete(proxyDispatchers.keys().next().value);
     }
-    const { ProxyAgent } = await import("undici");
-    const dispatcher = new ProxyAgent({
-      uri: normalized,
-      connect: EYEBALLS_CONNECT,
-      requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) },
-    });
-    proxyDispatchers.set(key, dispatcher);
+    proxyDispatchers.set(key, await buildProxyDispatcher(normalized, insecure));
   }
 
   return proxyDispatchers.get(key);
+}
+
+// One-off proxy dispatcher — never cached; used by fresh-socket replays where the
+// cached agent's pooled socket may be dead.
+async function buildProxyDispatcher(normalized, insecure = false) {
+  const { ProxyAgent } = await import("undici");
+  return new ProxyAgent({
+    uri: normalized,
+    connect: EYEBALLS_CONNECT,
+    requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) },
+  });
 }
 
 function isBodyReplaySafe(body) {
@@ -403,9 +410,9 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
 
     // Stale keep-alive recovery: a pooled socket died before returning headers. Replay
     // once on the fresh-socket dispatcher instead of waiting out the connect timeout.
+    // Applies to proxied calls too — the replay builds a one-off uncached dispatcher.
     if (
-      !proxyUrl
-      && !forceFreshSocket
+      !forceFreshSocket
       && !options.directFetch
       && !options.signal?.aborted
       && isBodyReplaySafe(options.body)
